@@ -64,7 +64,10 @@ public record SupplierResponse(
     [property: JsonPropertyName("email")] string? Email,
     [property: JsonPropertyName("contactName")] string? ContactName,
     [property: JsonPropertyName("balance")] decimal Balance,
-    [property: JsonPropertyName("creditLimit")] decimal CreditLimit
+    [property: JsonPropertyName("creditLimit")] decimal CreditLimit,
+    [property: JsonPropertyName("onHold")] bool OnHold,
+    [property: JsonPropertyName("accountStatus")] short AccountStatus,
+    [property: JsonPropertyName("creditPosition")] short CreditPosition
 );
 
 public record CreateSupplierRequest(
@@ -78,6 +81,36 @@ public record CreateSupplierRequest(
     [property: JsonPropertyName("email")] string? Email = null,
     [property: JsonPropertyName("contactName")] string? ContactName = null,
     [property: JsonPropertyName("creditLimit")] decimal? CreditLimit = null
+);
+
+public record UpdateSupplierRequest(
+    [property: JsonPropertyName("onHold")] bool? OnHold = null,
+    [property: JsonPropertyName("accountStatus")] short? AccountStatus = null,
+    [property: JsonPropertyName("creditPosition")] short? CreditPosition = null
+);
+
+public record MemoResponse(
+    [property: JsonPropertyName("accountRef")] string AccountRef,
+    [property: JsonPropertyName("memo")] string Memo
+);
+
+public record UpdateMemoRequest(
+    [property: JsonPropertyName("memo")] string Memo
+);
+
+// ============================================================================
+// Credit Bureau DTOs
+// ============================================================================
+
+public record CreditBureauRecord(
+    [property: JsonPropertyName("number")]     short   Number,
+    [property: JsonPropertyName("name")]       string? Name,
+    [property: JsonPropertyName("webAddress")] string? WebAddress
+);
+
+public record SetCreditBureauRequest(
+    [property: JsonPropertyName("name")]       string  Name,
+    [property: JsonPropertyName("webAddress")] string? WebAddress = null
 );
 
 // ============================================================================
@@ -485,6 +518,16 @@ public record BankAccountResponse(
     [property: JsonPropertyName("bankName")] string? BankName
 );
 
+public record BankReconciliationResponse(
+    [property: JsonPropertyName("accountRef")] string AccountRef,
+    [property: JsonPropertyName("bankName")] string? BankName,
+    [property: JsonPropertyName("currency")] int Currency,
+    [property: JsonPropertyName("reconDate")] string? ReconDate,
+    [property: JsonPropertyName("endDate")] string? EndDate,
+    [property: JsonPropertyName("openingBalance")] decimal OpeningBalance,
+    [property: JsonPropertyName("closingBalance")] decimal ClosingBalance
+);
+
 public record PaymentMethodResponse(
     [property: JsonPropertyName("code")] string Code,
     [property: JsonPropertyName("description")] string? Description,
@@ -644,3 +687,13 @@ public record ProjectCostCodeResponse(
     [property: JsonPropertyName("actualAmount")] decimal ActualAmount,
     [property: JsonPropertyName("variance")] decimal Variance
 );
+
+public record SetDocumentLinkRequest(
+    [property: JsonPropertyName("url")] string Url
+);
+
+public record DocumentLinkResponse(
+    [property: JsonPropertyName("transactionNumber")] int TransactionNumber,
+    [property: JsonPropertyName("url")] string? Url
+);
+

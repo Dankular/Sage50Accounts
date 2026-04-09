@@ -13,12 +13,14 @@ public class ApiServer : IDisposable
     private readonly HttpListener _listener;
     private readonly SageConnection _sage;
     private readonly string _prefix;
+    private readonly string _dataPath;
     private readonly JsonSerializerOptions _jsonOptions;
     private bool _disposed;
 
     public ApiServer(string dataPath, string username, string password, int port = 5000)
     {
         _prefix = $"http://+:{port}/";
+        _dataPath = dataPath;
         _listener = new HttpListener();
         _listener.Prefixes.Add(_prefix);
 
@@ -82,7 +84,7 @@ public class ApiServer : IDisposable
 
         // Add CORS headers
         response.AddHeader("Access-Control-Allow-Origin", "*");
-        response.AddHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        response.AddHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
         response.AddHeader("Access-Control-Allow-Headers", "Content-Type");
 
         // Handle preflight
@@ -127,7 +129,28 @@ public class ApiServer : IDisposable
     {
         // Swagger
         if (path == "/api/swagger.json" && method == "GET")
-            return (200, SwaggerGenerator.Generate(_prefix.TrimEnd('/')));
+        {
+            var supplierFields = _sage.EnumerateRecordFields("PurchaseRecord");
+            var customerFields = _sage.EnumerateRecordFields("SalesRecord");
+            return (200, SwaggerGenerator.Generate(_prefix.TrimEnd('/'), supplierFields, customerFields));
+        }
+
+        // Diagnostics - COM type probe
+        var comProbeMatch = Regex.Match(path, @"^/api/diagnostics/com-probe/([^/]+)$");
+        if (comProbeMatch.Success && method == "GET")
+        {
+            var recordType = Uri.UnescapeDataString(comProbeMatch.Groups[1].Value);
+            Console.WriteLine($"  Probing COM members for {recordType}");
+            var probeResult = _sage.ProbeComMembers(recordType);
+            return (200, probeResult);
+        }
+
+        if (path == "/api/diagnostics/object-types" && method == "GET")
+        {
+            Console.WriteLine("  Probing available SDO object types");
+            var types = _sage.ProbeAvailableObjectTypes();
+            return (200, types);
+        }
 
         // Company
         if (path == "/api/company" && method == "GET")
@@ -145,6 +168,7 @@ public class ApiServer : IDisposable
         {
             var accountRef = Uri.UnescapeDataString(customerMatch.Groups[1].Value);
             if (method == "GET") return GetCustomer(accountRef);
+            if (method == "PATCH") return await UpdateRecordFieldsAsync("SalesRecord", accountRef, request);
         }
 
         var customerExistsMatch = Regex.Match(path, @"^/api/customers/([^/]+)/exists$");
@@ -166,6 +190,7 @@ public class ApiServer : IDisposable
         {
             var accountRef = Uri.UnescapeDataString(supplierMatch.Groups[1].Value);
             if (method == "GET") return GetSupplier(accountRef);
+            if (method == "PATCH") return await UpdateRecordFieldsAsync("PurchaseRecord", accountRef, request);
         }
 
         var supplierExistsMatch = Regex.Match(path, @"^/api/suppliers/([^/]+)/exists$");
@@ -173,6 +198,37 @@ public class ApiServer : IDisposable
         {
             var accountRef = Uri.UnescapeDataString(supplierExistsMatch.Groups[1].Value);
             return SupplierExists(accountRef);
+        }
+
+        var supplierFieldsMatch = Regex.Match(path, @"^/api/suppliers/([^/]+)/fields$");
+        if (supplierFieldsMatch.Success && method == "GET")
+        {
+            var accountRef = Uri.UnescapeDataString(supplierFieldsMatch.Groups[1].Value);
+            return GetRecordFieldsResponse("PurchaseRecord", accountRef);
+        }
+
+        var supplierMemoMatch = Regex.Match(path, @"^/api/suppliers/([^/]+)/memo$");
+        if (supplierMemoMatch.Success)
+        {
+            var accountRef = Uri.UnescapeDataString(supplierMemoMatch.Groups[1].Value);
+            if (method == "GET") return GetMemoResponse("PurchaseRecord", accountRef);
+            if (method == "PUT") return await UpdateMemoAsync("PurchaseRecord", accountRef, request);
+        }
+
+        // Customer fields & memo
+        var customerFieldsMatch = Regex.Match(path, @"^/api/customers/([^/]+)/fields$");
+        if (customerFieldsMatch.Success && method == "GET")
+        {
+            var accountRef = Uri.UnescapeDataString(customerFieldsMatch.Groups[1].Value);
+            return GetRecordFieldsResponse("SalesRecord", accountRef);
+        }
+
+        var customerMemoMatch = Regex.Match(path, @"^/api/customers/([^/]+)/memo$");
+        if (customerMemoMatch.Success)
+        {
+            var accountRef = Uri.UnescapeDataString(customerMemoMatch.Groups[1].Value);
+            if (method == "GET") return GetMemoResponse("SalesRecord", accountRef);
+            if (method == "PUT") return await UpdateMemoAsync("SalesRecord", accountRef, request);
         }
 
         // Sales
@@ -307,6 +363,9 @@ public class ApiServer : IDisposable
         if (path == "/api/banks" && method == "GET")
             return GetBanks();
 
+        if (path == "/api/bankreconciliations" && method == "GET")
+            return GetBankReconciliations(request);
+
         if (path == "/api/paymentmethods" && method == "GET")
             return GetPaymentMethods();
 
@@ -368,6 +427,26 @@ public class ApiServer : IDisposable
 
         if (path == "/api/search/projects" && method == "GET")
             return SearchProjects(request);
+
+        // Credit Bureaus
+        if (path == "/api/credit-bureaus" && method == "GET")
+            return GetCreditBureaus();
+
+        var bureauMatch = Regex.Match(path, @"^/api/credit-bureaus/(\d+)$");
+        if (bureauMatch.Success && method == "PUT")
+        {
+            var number = short.Parse(bureauMatch.Groups[1].Value);
+            return await SetCreditBureauAsync(number, request);
+        }
+
+        // Document Links
+        var docLinkMatch = Regex.Match(path, @"^/api/documentLink/(\d+)$");
+        if (docLinkMatch.Success)
+        {
+            var txnNumber = int.Parse(docLinkMatch.Groups[1].Value);
+            if (method == "GET") return GetDocumentLink(txnNumber);
+            if (method == "POST") return await SetDocumentLinkAsync(txnNumber, request);
+        }
 
         // Not found
         return (404, ApiResponse.Error($"Endpoint not found: {method} {path}"));
@@ -483,7 +562,8 @@ public class ApiServer : IDisposable
         var suppliers = _sage.FindSuppliers(search, limit);
         var response = suppliers.Select(s => new SupplierResponse(
             s.AccountRef, s.Name, s.Address1, s.Address2, s.Address3,
-            s.Postcode, s.Telephone, s.Email, s.ContactName, s.Balance, s.CreditLimit
+            s.Postcode, s.Telephone, s.Email, s.ContactName, s.Balance, s.CreditLimit,
+            s.OnHold, s.AccountStatus, s.CreditPosition
         )).ToList();
 
         return (200, ApiResponse.Ok(response));
@@ -497,7 +577,8 @@ public class ApiServer : IDisposable
 
         var response = new SupplierResponse(
             supplier.AccountRef, supplier.Name, supplier.Address1, supplier.Address2, supplier.Address3,
-            supplier.Postcode, supplier.Telephone, supplier.Email, supplier.ContactName, supplier.Balance, supplier.CreditLimit
+            supplier.Postcode, supplier.Telephone, supplier.Email, supplier.ContactName, supplier.Balance, supplier.CreditLimit,
+            supplier.OnHold, supplier.AccountStatus, supplier.CreditPosition
         );
 
         return (200, ApiResponse.Ok(response));
@@ -507,6 +588,102 @@ public class ApiServer : IDisposable
     {
         var exists = _sage.SupplierExists(accountRef);
         return (200, ApiResponse.Ok(new ExistsResponse(exists, accountRef)));
+    }
+
+    // =========================================================================
+    // Generic Record Handlers (version-agnostic)
+    // =========================================================================
+
+    private (int, object) GetRecordFieldsResponse(string recordType, string accountRef)
+    {
+        var fields = _sage.GetRecordFields(recordType, accountRef);
+        if (fields == null)
+            return (404, ApiResponse.Error($"Account not found: {accountRef}"));
+        return (200, ApiResponse.Ok(fields));
+    }
+
+    private async Task<(int, object)> UpdateRecordFieldsAsync(string recordType, string accountRef, HttpListenerRequest request)
+    {
+        using var reader = new StreamReader(request.InputStream, request.ContentEncoding);
+        var json = await reader.ReadToEndAsync();
+        if (string.IsNullOrWhiteSpace(json))
+            return (400, ApiResponse.Error("Request body is empty"));
+
+        Dictionary<string, JsonElement>? body;
+        try
+        {
+            body = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json, _jsonOptions);
+        }
+        catch
+        {
+            return (400, ApiResponse.Error("Invalid JSON body"));
+        }
+
+        if (body == null || body.Count == 0)
+            return (400, ApiResponse.Error("No fields provided"));
+
+        // Convert JsonElement values to native types for SDO
+        var fieldsToUpdate = new Dictionary<string, object?>();
+        foreach (var kvp in body)
+        {
+            fieldsToUpdate[kvp.Key] = kvp.Value.ValueKind switch
+            {
+                JsonValueKind.String => kvp.Value.GetString(),
+                JsonValueKind.Number => kvp.Value.TryGetInt16(out var s) ? (object)s : kvp.Value.GetDecimal(),
+                JsonValueKind.True => (short)1,
+                JsonValueKind.False => (short)0,
+                JsonValueKind.Null => "",
+                _ => kvp.Value.ToString()
+            };
+        }
+
+        var (success, errors) = _sage.UpdateRecordFields(recordType, accountRef, fieldsToUpdate);
+
+        if (!success && errors.Any(e => e.Contains("not found")))
+            return (404, ApiResponse.Error($"Account not found: {accountRef}"));
+
+        if (!success)
+            return (500, ApiResponse.Error($"Failed to update {accountRef}: {string.Join("; ", errors)}"));
+
+        // Return updated fields
+        var updated = _sage.GetRecordFields(recordType, accountRef);
+        if (errors.Count > 0)
+            return (200, new { success = true, data = updated, warnings = errors, error = (string?)null });
+
+        return (200, ApiResponse.Ok(updated!));
+    }
+
+    private (int, object) GetMemoResponse(string recordType, string accountRef)
+    {
+        var memo = recordType == "PurchaseRecord"
+            ? _sage.GetSupplierMemo(accountRef)
+            : _sage.GetCustomerMemo(accountRef);
+
+        if (memo == null)
+            return (404, ApiResponse.Error($"Account not found: {accountRef}"));
+        return (200, ApiResponse.Ok(new MemoResponse(accountRef, memo)));
+    }
+
+    private async Task<(int, object)> UpdateMemoAsync(string recordType, string accountRef, HttpListenerRequest request)
+    {
+        var body = await ReadBodyAsync<UpdateMemoRequest>(request);
+        if (body == null)
+            return (400, ApiResponse.Error("Invalid request body. Expected: {\"memo\": \"text\"}"));
+
+        bool success;
+        if (recordType == "PurchaseRecord")
+            success = _sage.SetSupplierMemo(accountRef, body.Memo);
+        else
+            success = _sage.SetCustomerMemo(accountRef, body.Memo);
+
+        if (!success)
+            return (500, ApiResponse.Error($"Failed to update memo for: {accountRef}"));
+
+        var memo = recordType == "PurchaseRecord"
+            ? _sage.GetSupplierMemo(accountRef)
+            : _sage.GetCustomerMemo(accountRef);
+
+        return (200, ApiResponse.Ok(new MemoResponse(accountRef, memo ?? "")));
     }
 
     private async Task<(int, object)> CreateSupplierAsync(HttpListenerRequest request)
@@ -546,7 +723,8 @@ public class ApiServer : IDisposable
 
         var response = new SupplierResponse(
             created.AccountRef, created.Name, created.Address1, created.Address2, created.Address3,
-            created.Postcode, created.Telephone, created.Email, created.ContactName, created.Balance, created.CreditLimit
+            created.Postcode, created.Telephone, created.Email, created.ContactName, created.Balance, created.CreditLimit,
+            created.OnHold, created.AccountStatus, created.CreditPosition
         );
 
         return (201, ApiResponse.Ok(response));
@@ -1182,6 +1360,71 @@ public class ApiServer : IDisposable
         return (200, ApiResponse.Ok(banks));
     }
 
+    private (int, object) GetBankReconciliations(HttpListenerRequest request)
+    {
+        // Derive SQLite cache path: parent of ACCDATA + SQLData/SageLine50Cached.db
+        var parentDir = Path.GetDirectoryName(_dataPath.TrimEnd('\\', '/')) ?? _dataPath;
+        var sqlitePath = Path.Combine(parentDir, "SQLData", "SageLine50Cached.db");
+
+        if (!File.Exists(sqlitePath))
+            return (404, ApiResponse.Error($"Sage SQLite cache not found at: {sqlitePath}"));
+
+        var fromDate = request.QueryString["from"];
+        var accounts = request.QueryString["accounts"] ?? "";
+
+        try
+        {
+            var results = new List<BankReconciliationResponse>();
+            using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={sqlitePath};Mode=ReadOnly");
+            conn.Open();
+
+            var sql = new System.Text.StringBuilder(@"
+                SELECT br.BANK_RECONCILIATION_BANK_REF  AS account_ref,
+                       b.NAME                            AS bank_name,
+                       b.CURRENCY,
+                       br.BANK_RECONCILIATION_DATE       AS recon_date,
+                       br.BANK_RECONCILIATION_END_DATE   AS end_date,
+                       br.BANK_RECONCILIATION_OPENING_BALANCE AS opening,
+                       br.BANK_RECONCILIATION_END_BALANCE     AS closing
+                FROM BANK_RECONCILIATIONS br
+                JOIN BANK b ON br.BANK_RECONCILIATION_BANK_REF = b.ACCOUNT_REF
+                WHERE 1=1");
+
+            if (!string.IsNullOrEmpty(fromDate))
+                sql.Append($" AND br.BANK_RECONCILIATION_END_DATE >= '{fromDate}'");
+
+            if (!string.IsNullOrEmpty(accounts))
+            {
+                var refs = string.Join(",", accounts.Split(',').Select(a => $"'{a.Trim()}'"));
+                sql.Append($" AND br.BANK_RECONCILIATION_BANK_REF IN ({refs})");
+            }
+
+            sql.Append(" ORDER BY br.BANK_RECONCILIATION_END_DATE DESC, br.BANK_RECONCILIATION_BANK_REF");
+
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = sql.ToString();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                results.Add(new BankReconciliationResponse(
+                    AccountRef:     reader.GetString(0),
+                    BankName:       reader.IsDBNull(1) ? null : reader.GetString(1),
+                    Currency:       reader.IsDBNull(2) ? 1  : reader.GetInt32(2),
+                    ReconDate:      reader.IsDBNull(3) ? null : reader.GetString(3),
+                    EndDate:        reader.IsDBNull(4) ? null : reader.GetString(4),
+                    OpeningBalance: reader.IsDBNull(5) ? 0m  : reader.GetDecimal(5),
+                    ClosingBalance: reader.IsDBNull(6) ? 0m  : reader.GetDecimal(6)
+                ));
+            }
+
+            return (200, ApiResponse.Ok(results));
+        }
+        catch (Exception ex)
+        {
+            return (500, ApiResponse.Error($"Bank reconciliation query failed: {ex.Message}"));
+        }
+    }
+
     private (int, object) GetPaymentMethods()
     {
         var methods = _sage.GetPaymentMethods();
@@ -1493,6 +1736,29 @@ public class ApiServer : IDisposable
     // Helpers
     // =========================================================================
 
+    // =========================================================================
+    // Credit Bureau Handlers
+    // =========================================================================
+
+    private (int, object) GetCreditBureaus()
+    {
+        var bureaus = _sage.GetCreditBureaus();
+        return (200, ApiResponse.Ok(bureaus));
+    }
+
+    private async Task<(int, object)> SetCreditBureauAsync(short number, HttpListenerRequest request)
+    {
+        var req = await ReadBodyAsync<SetCreditBureauRequest>(request);
+        if (req == null)
+            return (400, ApiResponse.Error("Invalid request body"));
+
+        var (success, error) = _sage.SetCreditBureau(number, req.Name, req.WebAddress);
+        if (!success)
+            return (500, ApiResponse.Error(error ?? "Failed to set credit bureau"));
+
+        return (200, ApiResponse.Ok(new { number, name = req.Name, webAddress = req.WebAddress }));
+    }
+
     private async Task<T?> ReadBodyAsync<T>(HttpListenerRequest request) where T : class
     {
         if (!request.HasEntityBody)
@@ -1508,6 +1774,35 @@ public class ApiServer : IDisposable
         {
             return null;
         }
+    }
+
+    // =========================================================================
+    // Document Link Handlers
+    // =========================================================================
+
+    private (int, object) GetDocumentLink(int transactionNumber)
+    {
+        var url = _sage.GetDocumentLink(transactionNumber);
+        if (url == null)
+            return (404, ApiResponse.Error($"Transaction {transactionNumber} not found or has no document link"));
+
+        return (200, ApiResponse.Ok(new DocumentLinkResponse(transactionNumber, url)));
+    }
+
+    private async Task<(int, object)> SetDocumentLinkAsync(int transactionNumber, HttpListenerRequest request)
+    {
+        var body = await ReadBodyAsync<SetDocumentLinkRequest>(request);
+        if (body == null)
+            return (400, ApiResponse.Error("Invalid request body"));
+
+        if (string.IsNullOrWhiteSpace(body.Url))
+            return (400, ApiResponse.Error("url is required"));
+
+        var success = _sage.SetDocumentLink(transactionNumber, body.Url);
+        if (!success)
+            return (500, ApiResponse.Error($"Failed to set document link for transaction {transactionNumber}"));
+
+        return (200, ApiResponse.Ok(new DocumentLinkResponse(transactionNumber, body.Url)));
     }
 
     public void Dispose()

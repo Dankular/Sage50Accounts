@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Reflection;
 using System.Diagnostics;
 using System.IO.Compression;
@@ -170,6 +171,20 @@ class Program
                 Console.WriteLine($"Error starting API server: {ex.Message}");
             }
 
+            return;
+        }
+
+        // HyperAccounts bulk supplier terms update (no SDO required)
+        // Usage: ha-supplier-terms [baseUrl] [authToken] [--account=REF]
+        // --account=REF  only update that one supplier (for testing)
+        if (args.Length > 0 && args[0].Equals("ha-supplier-terms", StringComparison.OrdinalIgnoreCase))
+        {
+            var haBaseUrl   = args.Length > 1 ? args[1] : "https://efret-sage-01:50027";
+            var haToken     = args.Length > 2 ? args[2] : "D7quFMfCeVCqL8y7BR8qjVKg";
+            var accountArg  = args.FirstOrDefault(a => a.StartsWith("--account=", StringComparison.OrdinalIgnoreCase));
+            var testAccount = accountArg?.Split('=')[1];
+
+            await HyperAccountsBulkSupplierTerms(haBaseUrl, haToken, testAccount);
             return;
         }
 
@@ -643,6 +658,30 @@ class Program
                 Console.WriteLine($"Customer Change: {(customerAfter?.Balance ?? 0) - (customerBefore?.Balance ?? 0):C}");
                 Console.WriteLine($"Supplier Change: {(supplierAfter?.Balance ?? 0) - (supplierBefore?.Balance ?? 0):C}");
             }
+            // Bulk update all supplier payment terms
+            else if (args.Any(a => a.Equals("supplier-terms", StringComparison.OrdinalIgnoreCase)))
+            {
+                Console.WriteLine("\n*** BULK UPDATE ALL SUPPLIER PAYMENT TERMS ***");
+                Console.WriteLine("  Setting TERMS='60 days EOM', PAYMENT_DUE_DAYS=90 on ALL suppliers");
+                Console.WriteLine("\n  Press ENTER to continue or Ctrl+C to cancel...");
+                Console.ReadLine();
+
+                var fields = new Dictionary<string, object?>
+                {
+                    ["TERMS"] = "60 days EOM",
+                    ["PAYMENT_DUE_DAYS"] = (short)90
+                };
+
+                var (updated, failed, bulkErrors) = sage.BulkUpdateAllSupplierFields(fields);
+
+                Console.WriteLine($"\nResults: {updated} updated, {failed} failed");
+                if (bulkErrors.Any())
+                {
+                    Console.WriteLine("\nErrors:");
+                    foreach (var err in bulkErrors)
+                        Console.WriteLine($"  {err}");
+                }
+            }
             else
             {
                 Console.WriteLine("\nCommands:");
@@ -658,9 +697,10 @@ class Program
                 Console.WriteLine("  purchase - Post via PopPost (Purchase Order Processing)");
                 Console.WriteLine("");
                 Console.WriteLine("  Account Management:");
-                Console.WriteLine("  newcust  - Create new test customer");
-                Console.WriteLine("  newsup   - Create new test supplier");
-                Console.WriteLine("  lookup   - Search customers/suppliers");
+                Console.WriteLine("  newcust        - Create new test customer");
+                Console.WriteLine("  newsup         - Create new test supplier");
+                Console.WriteLine("  lookup         - Search customers/suppliers");
+                Console.WriteLine("  supplier-terms - Bulk set TERMS='60 days EOM', PAYMENT_DUE_DAYS=90 on all suppliers");
                 Console.WriteLine("");
                 Console.WriteLine("  Nominal Ledger:");
                 Console.WriteLine("  nominals - List nominal codes");
@@ -687,6 +727,183 @@ class Program
         {
             Console.WriteLine($"\nError: {ex.Message}");
             Console.WriteLine(ex.StackTrace);
+        }
+    }
+
+    /// <summary>
+    /// Bulk-update all supplier payment terms via HyperAccounts REST API.
+    /// Works while users are logged into Sage - no SDO connection required.
+    /// </summary>
+    static async Task HyperAccountsBulkSupplierTerms(string baseUrl, string authToken, string? singleAccount = null)
+    {
+        var isSingleMode = !string.IsNullOrEmpty(singleAccount);
+        Console.WriteLine(isSingleMode
+            ? $"\n*** TEST: UPDATE SINGLE SUPPLIER '{singleAccount}' (via HyperAccounts) ***"
+            : "\n*** BULK UPDATE ALL SUPPLIER PAYMENT TERMS (via HyperAccounts) ***");
+        Console.WriteLine($"  API: {baseUrl}");
+        Console.WriteLine("  Setting terms='60 days EOM', paymentDueDays=90");
+        Console.WriteLine("\n  Press ENTER to continue or Ctrl+C to cancel...");
+        Console.ReadLine();
+
+        using var handler = new System.Net.Http.HttpClientHandler
+        {
+            ServerCertificateCustomValidationCallback = (_, _, _, _) => true
+        };
+        using var client = new System.Net.Http.HttpClient(handler)
+        {
+            BaseAddress = new Uri(baseUrl),
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+        client.DefaultRequestHeaders.Add("AuthToken", authToken);
+
+        // 1. Build account list — either single test account or fetch all
+        List<string> accountRefs;
+        if (isSingleMode)
+        {
+            accountRefs = new List<string> { singleAccount! };
+        }
+        else
+        {
+            Console.WriteLine("\nFetching all suppliers...");
+            try
+            {
+                var resp = await client.GetAsync("/api/searchPurchaseLedger");
+                var body = await resp.Content.ReadAsStringAsync();
+                if (!resp.IsSuccessStatusCode)
+                {
+                    Console.WriteLine($"  ERROR fetching suppliers: {resp.StatusCode} - {body}");
+                    return;
+                }
+
+                var json = System.Text.Json.JsonDocument.Parse(body).RootElement;
+                accountRefs = new List<string>();
+                if (json.TryGetProperty("results", out var results))
+                {
+                    foreach (var item in results.EnumerateArray())
+                    {
+                        if (item.TryGetProperty("accountRef", out var ar))
+                        {
+                            var r = ar.GetString();
+                            if (!string.IsNullOrEmpty(r)) accountRefs.Add(r);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"  ERROR: {ex.Message}");
+                return;
+            }
+
+            Console.WriteLine($"  Found {accountRefs.Count} suppliers");
+        }
+
+        // 2. Update each supplier in Sage + AXS (2 workers, retry w/ backoff for rate limits)
+        const string axsConnStr = @"Data Source=EFRET-APP-01\EFRET;Initial Catalog=axs;Integrated Security=True;TrustServerCertificate=True";
+        int updated = 0, failed = 0;
+        var errors = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var consoleLock = new object();
+
+        await Parallel.ForEachAsync(accountRefs,
+            new ParallelOptions { MaxDegreeOfParallelism = 1 },
+            async (accountRef, _) =>
+        {
+            var sageOk = false;
+            var axsOk  = false;
+            string axsDetail = "";
+
+            // --- Sage update with retry/backoff ---
+            const int maxRetries = 5;
+            for (int attempt = 0; attempt < maxRetries; attempt++)
+            {
+                try
+                {
+                    var payload = System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        accountRef,
+                        terms = "60 days EOM",
+                        paymentDueDays = 90
+                    });
+                    var content = new System.Net.Http.StringContent(payload, System.Text.Encoding.UTF8, "application/json");
+                    var resp = await client.PatchAsync("/api/supplier", content);
+                    var body = await resp.Content.ReadAsStringAsync();
+
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        sageOk = true;
+                        break;
+                    }
+
+                    // Rate limited / busy — backoff and retry
+                    var delay = (int)Math.Pow(2, attempt) * 1000; // 1s, 2s, 4s, 8s, 16s
+                    if (attempt < maxRetries - 1)
+                        await Task.Delay(delay);
+                    else
+                        errors.Add($"{accountRef} [Sage]: {resp.StatusCode} - {body}");
+                }
+                catch (Exception ex)
+                {
+                    if (attempt < maxRetries - 1)
+                        await Task.Delay((int)Math.Pow(2, attempt) * 1000);
+                    else
+                        errors.Add($"{accountRef} [Sage]: {ex.Message}");
+                }
+            }
+
+            // --- AXS update: try Contractor first, fall back to Account ---
+            try
+            {
+                using var conn = new Microsoft.Data.SqlClient.SqlConnection(axsConnStr);
+                await conn.OpenAsync();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+                    UPDATE cc
+                    SET cc.CCPaymentTerm = 90, cc.CCEOM = 1
+                    FROM companycontact cc
+                    JOIN company c ON cc.CompanyId = c.CompanyId
+                    WHERE c.CompanyCode = @code
+                      AND cc.CCType = 'Contractor'";
+                cmd.Parameters.AddWithValue("@code", accountRef);
+                var rows = await cmd.ExecuteNonQueryAsync();
+
+                if (rows == 0)
+                {
+                    // Fallback: try CCType='Account'
+                    cmd.CommandText = @"
+                        UPDATE cc
+                        SET cc.CCPaymentTerm = 90, cc.CCEOM = 1
+                        FROM companycontact cc
+                        JOIN company c ON cc.CompanyId = c.CompanyId
+                        WHERE c.CompanyCode = @code
+                          AND cc.CCType = 'Account'";
+                    rows = await cmd.ExecuteNonQueryAsync();
+                    axsDetail = rows > 0 ? $"AXS OK via Account ({rows} row(s))" : "AXS: no row";
+                }
+                else
+                {
+                    axsDetail = $"AXS OK via Contractor ({rows} row(s))";
+                }
+                axsOk = true;
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"{accountRef} [AXS]: {ex.Message}");
+                axsDetail = $"AXS ERROR: {ex.Message}";
+            }
+
+            if (sageOk && axsOk) Interlocked.Increment(ref updated);
+            else Interlocked.Increment(ref failed);
+
+            lock (consoleLock)
+                Console.WriteLine($"  {accountRef}: Sage {(sageOk ? "OK" : "FAIL")} | {axsDetail}");
+        });
+
+        Console.WriteLine($"\nResults: {updated} fully updated, {failed} with errors");
+        if (!errors.IsEmpty)
+        {
+            Console.WriteLine("\nErrors:");
+            foreach (var err in errors)
+                Console.WriteLine($"  {err}");
         }
     }
 }
@@ -1856,62 +2073,89 @@ class SageConnection : IDisposable
         // Try multiple connection approaches using InvokeMember for better COM interop
         var workspaceType = ((object)_workspace).GetType();
 
-        // Connection attempts - the 4-param version is correct for Sage 50 v32
-        // Parameters: DataPath, UserName, Password, UniqueID
-        // Use timestamp+random to ensure unique ID each time
-        var uniqueId = $"SageConn_{DateTime.Now.Ticks}_{new Random().Next(1000, 9999)}";
+        // Set PartialData = true to allow connection alongside active Sage users
+        try
+        {
+            workspaceType.InvokeMember("PartialData", BindingFlags.SetProperty, null, _workspace, new object[] { true });
+            Console.WriteLine("  PartialData = true (concurrent access mode)");
+        }
+        catch { /* not available on this version */ }
+
+        // Connection attempts - try multiple parameter combinations for compatibility
+        // v32: Connect(DataPath, UserName, Password, UniqueID) - 4 params
+        // v28: Connect(DataPath, UserName, Password) - 3 params
+        var uniqueId = $"SageConn_{Guid.NewGuid():N}";
 
         var connectionAttempts = new (string Name, object[] Args)[]
         {
             ("Standard 4 params", new object[] { dataPath, username, password, uniqueId }),
+            ("3 params (no uniqueId)", new object[] { dataPath, username, password }),
+            ("5 params (serial+period)", new object[] { dataPath, "", 0, username, password }),
         };
 
         bool connected = false;
+        const int retriesPerAttempt = 5;
+        const int retryDelayMs = 5000;
+        string? lastError = null;
+
         foreach (var (name, args) in connectionAttempts)
         {
-            try
+            for (int attempt = 1; attempt <= retriesPerAttempt; attempt++)
             {
-                Console.WriteLine($"  Trying: {name}...");
-                var result = workspaceType.InvokeMember(
-                    "Connect",
-                    BindingFlags.InvokeMethod,
-                    null,
-                    _workspace,
-                    args);
-                Console.WriteLine($"    Result: {result}");
-                if (result != null && !result.Equals(false) && !result.Equals(0))
+                try
                 {
-                    connected = true;
-                    Console.WriteLine("Connected to Sage 50 successfully!");
-                    break;
-                }
-            }
-            catch (TargetInvocationException tie)
-            {
-                var msg = tie.InnerException?.Message ?? tie.Message;
-                Console.WriteLine($"    Failed: {msg}");
+                    if (attempt == 1)
+                        Console.WriteLine($"  Trying: {name}...");
+                    else
+                        Console.WriteLine($"  Retry {attempt}/{retriesPerAttempt}...");
 
-                // Check for busy error - connection params are correct but Sage is in use
-                if (msg.Contains("busy", StringComparison.OrdinalIgnoreCase))
+                    var result = workspaceType.InvokeMember(
+                        "Connect",
+                        BindingFlags.InvokeMethod,
+                        null,
+                        _workspace,
+                        args);
+                    Console.WriteLine($"    Result: {result}");
+                    if (result != null && !result.Equals(false) && !result.Equals(0))
+                    {
+                        connected = true;
+                        Console.WriteLine("Connected to Sage 50 successfully!");
+                        break;
+                    }
+                }
+                catch (TargetInvocationException tie)
                 {
-                    Console.WriteLine("\n*** Sage 50 is currently in use! ***");
-                    Console.WriteLine("    Please close Sage 50 on all machines and try again.");
-                    Console.WriteLine("    Or wait for other users to finish their session.");
+                    var msg = tie.InnerException?.Message ?? tie.Message;
+                    lastError = msg;
+                    Console.WriteLine($"    Failed: {msg}");
 
-                    // Check for local Sage processes
-                    CheckSageProcesses();
-                    throw new InvalidOperationException("Sage is busy - close the application and retry");
+                    if (msg.Contains("busy", StringComparison.OrdinalIgnoreCase) && attempt < retriesPerAttempt)
+                    {
+                        Console.WriteLine($"    Sage is busy - waiting {retryDelayMs / 1000}s before retry...");
+                        System.Threading.Thread.Sleep(retryDelayMs);
+                        continue;
+                    }
                 }
+                catch (Exception ex)
+                {
+                    lastError = ex.Message;
+                    Console.WriteLine($"    Failed: {ex.Message}");
+                }
+                break; // move to next attempt variant
             }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"    Failed: {ex.Message}");
-            }
+
+            if (connected) break;
         }
 
         if (!connected)
         {
-            // Try direct COM approach using SDOApp objects
+            if (lastError?.Contains("busy", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                Console.WriteLine("\n*** Workspace connect remained busy - trying SDOApp fallback ***");
+                CheckSageProcesses();
+            }
+
+            // Try direct COM approach using SDOApp objects (works alongside active Sage sessions)
             Console.WriteLine("\n  Trying SDOApp direct approach...");
             TryDirectSdoAppConnection(dataPath, username, password);
         }
@@ -2941,6 +3185,504 @@ class SageConnection : IDisposable
     }
 
     /// <summary>
+    /// Enumerate field names and their current types from a record (reads first record).
+    /// Used to dynamically build schemas (e.g. for Swagger).
+    /// Returns field name → SDO type string pairs.
+    /// </summary>
+    public List<(string Name, string TypeHint)> EnumerateRecordFields(string recordType)
+    {
+        var result = new List<(string, string)>();
+        if (_workspace == null) return result;
+
+        try
+        {
+            var record = InvokeComMethod(_workspace, "CreateObject", recordType);
+            if (record == null) return result;
+
+            InvokeComMethod(record, "MoveFirst");
+            var eof = InvokeComMethod(record, "IsEOF");
+            if (eof != null && (bool)eof) return result;
+
+            var fields = GetComProperty(record, "Fields");
+            if (fields == null) return result;
+
+            var countObj = fields.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, fields, null);
+            int fieldCount = countObj is int fc ? fc : 0;
+
+            for (int i = 1; i <= fieldCount; i++)
+            {
+                try
+                {
+                    var field = fields.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, fields, new object[] { i });
+                    if (field == null) continue;
+
+                    var name = GetComProperty(field, "Name")?.ToString() ?? $"Field_{i}";
+                    var value = GetComProperty(field, "Value");
+
+                    // Infer type from the value
+                    string typeHint = value switch
+                    {
+                        short => "integer",
+                        int => "integer",
+                        long => "integer",
+                        decimal => "number",
+                        double => "number",
+                        float => "number",
+                        bool => "boolean",
+                        DateTime => "date-time",
+                        _ => "string"
+                    };
+
+                    result.Add((name, typeHint));
+                }
+                catch { }
+            }
+
+            // Add the Memo property
+            result.Add(("_MEMO", "string"));
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  EnumerateRecordFields error: {ex.Message}");
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Get all fields from a ledger record (version-agnostic, enumerates SDO fields at runtime)
+    /// Works with any record type: PurchaseRecord, SalesRecord, etc.
+    /// </summary>
+    public Dictionary<string, object?>? GetRecordFields(string recordType, string accountRef)
+    {
+        if (_workspace == null) return null;
+
+        try
+        {
+            var record = InvokeComMethod(_workspace, "CreateObject", recordType);
+            if (record == null) return null;
+
+            InvokeComMethod(record, "MoveFirst");
+
+            while (true)
+            {
+                var eof = InvokeComMethod(record, "IsEOF");
+                if (eof != null && (bool)eof) break;
+
+                var acctRef = GetFieldValue(record, "ACCOUNT_REF");
+                if (acctRef?.ToString()?.Equals(accountRef, StringComparison.OrdinalIgnoreCase) ?? false)
+                {
+                    var result = new Dictionary<string, object?>();
+
+                    // Enumerate all fields dynamically from the SDO
+                    var fields = GetComProperty(record, "Fields");
+                    if (fields != null)
+                    {
+                        var countObj = fields.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, fields, null);
+                        int fieldCount = countObj is int fc ? fc : 0;
+
+                        for (int i = 1; i <= fieldCount; i++)
+                        {
+                            try
+                            {
+                                var field = fields.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, fields, new object[] { i });
+                                if (field == null) continue;
+
+                                var name = GetComProperty(field, "Name")?.ToString() ?? $"Field_{i}";
+                                var value = GetComProperty(field, "Value");
+                                result[name] = value;
+                            }
+                            catch { }
+                        }
+                    }
+
+                    // Include the Memo property (not part of Fields collection)
+                    try
+                    {
+                        result["_MEMO"] = GetComProperty(record, "Memo")?.ToString() ?? "";
+                    }
+                    catch { }
+
+                    return result;
+                }
+
+                InvokeComMethod(record, "MoveNext");
+            }
+
+            return null; // not found
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  GetRecordFields error: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Update arbitrary fields on a ledger record (version-agnostic).
+    /// Accepts a dictionary of field names to values. Use "_MEMO" key for the Memo property.
+    /// </summary>
+    public (bool success, List<string> errors) UpdateRecordFields(string recordType, string accountRef, Dictionary<string, object?> fieldsToUpdate)
+    {
+        var errors = new List<string>();
+        if (_workspace == null) { errors.Add("No workspace"); return (false, errors); }
+
+        try
+        {
+            var record = InvokeComMethod(_workspace, "CreateObject", recordType);
+            if (record == null) { errors.Add($"Could not create {recordType}"); return (false, errors); }
+
+            InvokeComMethod(record, "MoveFirst");
+
+            while (true)
+            {
+                var eof = InvokeComMethod(record, "IsEOF");
+                if (eof != null && (bool)eof) break;
+
+                var acctRef = GetFieldValue(record, "ACCOUNT_REF");
+                if (acctRef?.ToString()?.Equals(accountRef, StringComparison.OrdinalIgnoreCase) ?? false)
+                {
+                    Console.WriteLine($"  Found {recordType} {accountRef}, updating {fieldsToUpdate.Count} field(s)");
+                    InvokeComMethod(record, "Edit");
+
+                    foreach (var kvp in fieldsToUpdate)
+                    {
+                        try
+                        {
+                            if (kvp.Key == "_MEMO")
+                            {
+                                SetComProperty(record, "Memo", kvp.Value?.ToString() ?? "");
+                                Console.WriteLine($"  Set Memo");
+                            }
+                            else
+                            {
+                                SetFieldByName(record, kvp.Key, kvp.Value!);
+                                Console.WriteLine($"  Set {kvp.Key} = {kvp.Value}");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            var msg = $"Failed to set {kvp.Key}: {ex.InnerException?.Message ?? ex.Message}";
+                            Console.WriteLine($"  {msg}");
+                            errors.Add(msg);
+                        }
+                    }
+
+                    var result = InvokeComMethod(record, "Update");
+                    if (result != null && (bool)result)
+                    {
+                        Console.WriteLine($"  {recordType} {accountRef} updated successfully");
+                        return (true, errors);
+                    }
+                    else
+                    {
+                        errors.Add("Update() returned false");
+                        return (false, errors);
+                    }
+                }
+
+                InvokeComMethod(record, "MoveNext");
+            }
+
+            errors.Add($"Account {accountRef} not found");
+            return (false, errors);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  UpdateRecordFields error: {ex.Message}");
+            errors.Add(ex.InnerException?.Message ?? ex.Message);
+            return (false, errors);
+        }
+    }
+
+    /// <summary>
+    /// Bulk update a set of fields on ALL supplier (PurchaseRecord) records in a single pass.
+    /// More efficient than calling UpdateRecordFields per account.
+    /// </summary>
+    public (int updated, int failed, List<string> errors) BulkUpdateAllSupplierFields(Dictionary<string, object?> fieldsToUpdate)
+    {
+        int updated = 0, failed = 0;
+        var errors = new List<string>();
+        if (_workspace == null) { errors.Add("No workspace"); return (0, 0, errors); }
+
+        try
+        {
+            var purchaseRecord = InvokeComMethod(_workspace, "CreateObject", "PurchaseRecord");
+            if (purchaseRecord == null) { errors.Add("Could not create PurchaseRecord"); return (0, 0, errors); }
+
+            InvokeComMethod(purchaseRecord, "MoveFirst");
+
+            while (true)
+            {
+                var eof = InvokeComMethod(purchaseRecord, "IsEOF");
+                if (eof != null && (bool)eof) break;
+
+                var accountRef = GetFieldValue(purchaseRecord, "ACCOUNT_REF")?.ToString() ?? "(unknown)";
+
+                try
+                {
+                    InvokeComMethod(purchaseRecord, "Edit");
+
+                    foreach (var kvp in fieldsToUpdate)
+                    {
+                        try
+                        {
+                            SetFieldByName(purchaseRecord, kvp.Key, kvp.Value!);
+                        }
+                        catch (Exception ex)
+                        {
+                            var msg = $"{accountRef}: Failed to set {kvp.Key}: {ex.InnerException?.Message ?? ex.Message}";
+                            Console.WriteLine($"  {msg}");
+                            errors.Add(msg);
+                        }
+                    }
+
+                    var result = InvokeComMethod(purchaseRecord, "Update");
+                    if (result != null && (bool)result)
+                    {
+                        Console.WriteLine($"  Updated {accountRef}");
+                        updated++;
+                    }
+                    else
+                    {
+                        var msg = $"{accountRef}: Update() returned false";
+                        Console.WriteLine($"  {msg}");
+                        errors.Add(msg);
+                        failed++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    var msg = $"{accountRef}: {ex.InnerException?.Message ?? ex.Message}";
+                    Console.WriteLine($"  Error: {msg}");
+                    errors.Add(msg);
+                    failed++;
+                }
+
+                InvokeComMethod(purchaseRecord, "MoveNext");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  BulkUpdateAllSupplierFields error: {ex.Message}");
+            errors.Add(ex.InnerException?.Message ?? ex.Message);
+        }
+
+        return (updated, failed, errors);
+    }
+
+    /// <summary>
+    /// Get memo text from a supplier account
+    /// </summary>
+    public string? GetSupplierMemo(string accountRef)
+    {
+        return GetRecordMemo("PurchaseRecord", accountRef);
+    }
+
+    /// <summary>
+    /// Set memo text on a supplier account
+    /// </summary>
+    public bool SetSupplierMemo(string accountRef, string memo)
+    {
+        return SetRecordMemo("PurchaseRecord", accountRef, memo);
+    }
+
+    /// <summary>
+    /// Get memo text from a customer account
+    /// </summary>
+    public string? GetCustomerMemo(string accountRef)
+    {
+        return GetRecordMemo("SalesRecord", accountRef);
+    }
+
+    /// <summary>
+    /// Set memo text on a customer account
+    /// </summary>
+    public bool SetCustomerMemo(string accountRef, string memo)
+    {
+        return SetRecordMemo("SalesRecord", accountRef, memo);
+    }
+
+    /// <summary>
+    /// Read memo from a ledger record (SalesRecord or PurchaseRecord)
+    /// </summary>
+    private string? GetRecordMemo(string recordType, string accountRef)
+    {
+        if (_workspace == null) return null;
+
+        try
+        {
+            var record = InvokeComMethod(_workspace, "CreateObject", recordType);
+            if (record == null) return null;
+
+            InvokeComMethod(record, "MoveFirst");
+
+            while (true)
+            {
+                var eof = InvokeComMethod(record, "IsEOF");
+                if (eof != null && (bool)eof) break;
+
+                var acctRef = GetFieldValue(record, "ACCOUNT_REF");
+                if (acctRef?.ToString()?.Equals(accountRef, StringComparison.OrdinalIgnoreCase) ?? false)
+                {
+                    return GetComProperty(record, "Memo")?.ToString() ?? "";
+                }
+
+                InvokeComMethod(record, "MoveNext");
+            }
+
+            return null; // not found
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  GetRecordMemo error: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Write memo on a ledger record (SalesRecord or PurchaseRecord)
+    /// </summary>
+    private bool SetRecordMemo(string recordType, string accountRef, string memo)
+    {
+        if (_workspace == null) return false;
+
+        try
+        {
+            var record = InvokeComMethod(_workspace, "CreateObject", recordType);
+            if (record == null)
+            {
+                Console.WriteLine($"  Could not create {recordType}");
+                return false;
+            }
+
+            InvokeComMethod(record, "MoveFirst");
+
+            while (true)
+            {
+                var eof = InvokeComMethod(record, "IsEOF");
+                if (eof != null && (bool)eof) break;
+
+                var acctRef = GetFieldValue(record, "ACCOUNT_REF");
+                if (acctRef?.ToString()?.Equals(accountRef, StringComparison.OrdinalIgnoreCase) ?? false)
+                {
+                    InvokeComMethod(record, "Edit");
+                    SetComProperty(record, "Memo", memo);
+                    var result = InvokeComMethod(record, "Update");
+                    if (result != null && (bool)result)
+                    {
+                        Console.WriteLine($"  {recordType} {accountRef} memo updated");
+                        return true;
+                    }
+                    Console.WriteLine($"  Failed to update {recordType} {accountRef} memo");
+                    return false;
+                }
+
+                InvokeComMethod(record, "MoveNext");
+            }
+
+            Console.WriteLine($"  {recordType} {accountRef} not found");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  SetRecordMemo error: {ex.Message}");
+            if (ex.InnerException != null)
+                Console.WriteLine($"  Inner: {ex.InnerException.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Update supplier credit control fields (on hold, account status, credit position)
+    /// </summary>
+    /// <param name="accountRef">Supplier account reference</param>
+    /// <param name="onHold">Set on-hold flag (true/false), or null to leave unchanged</param>
+    /// <param name="accountStatus">Account status (0=Open, 1-8=various hold reasons), or null to leave unchanged</param>
+    /// <param name="creditPosition">Credit position (0=Nothing, 1=Warning, 2=Restrict), or null to leave unchanged</param>
+    public bool UpdateSupplierCreditControl(string accountRef, bool? onHold = null, short? accountStatus = null, short? creditPosition = null)
+    {
+        if (_workspace == null) return false;
+
+        try
+        {
+            var purchaseRecord = InvokeComMethod(_workspace, "CreateObject", "PurchaseRecord");
+            if (purchaseRecord == null)
+            {
+                Console.WriteLine("  Could not create PurchaseRecord object");
+                return false;
+            }
+
+            InvokeComMethod(purchaseRecord, "MoveFirst");
+
+            while (true)
+            {
+                var eof = InvokeComMethod(purchaseRecord, "IsEOF");
+                if (eof != null && (bool)eof) break;
+
+                var acctRef = GetFieldValue(purchaseRecord, "ACCOUNT_REF");
+                if (acctRef?.ToString()?.Equals(accountRef, StringComparison.OrdinalIgnoreCase) ?? false)
+                {
+                    Console.WriteLine($"  Found supplier {accountRef}");
+                    try
+                    {
+                        InvokeComMethod(purchaseRecord, "Edit");
+
+                        if (onHold.HasValue)
+                        {
+                            SetFieldByName(purchaseRecord, "ACCOUNT_ON_HOLD", onHold.Value ? (short)1 : (short)0);
+                            Console.WriteLine($"  Set ACCOUNT_ON_HOLD = {(onHold.Value ? 1 : 0)}");
+                        }
+
+                        if (accountStatus.HasValue)
+                        {
+                            SetFieldByName(purchaseRecord, "ACCOUNT_STATUS", accountStatus.Value);
+                            Console.WriteLine($"  Set ACCOUNT_STATUS = {accountStatus.Value}");
+                        }
+
+                        if (creditPosition.HasValue)
+                        {
+                            SetFieldByName(purchaseRecord, "CREDIT_POSITION", creditPosition.Value);
+                            Console.WriteLine($"  Set CREDIT_POSITION = {creditPosition.Value}");
+                        }
+                    }
+                    catch (Exception setEx)
+                    {
+                        Console.WriteLine($"  SetField error: {setEx.Message}");
+                        if (setEx.InnerException != null)
+                            Console.WriteLine($"  Inner: {setEx.InnerException.Message}");
+                        return false;
+                    }
+
+                    var result = InvokeComMethod(purchaseRecord, "Update");
+                    if (result != null && (bool)result)
+                    {
+                        Console.WriteLine($"  Supplier {accountRef} credit control updated successfully");
+                        return true;
+                    }
+                    else
+                    {
+                        Console.WriteLine($"  Failed to update supplier {accountRef}");
+                        return false;
+                    }
+                }
+
+                InvokeComMethod(purchaseRecord, "MoveNext");
+            }
+
+            Console.WriteLine($"  Supplier {accountRef} not found");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  UpdateSupplierCreditControl error: {ex.Message}");
+            if (ex.InnerException != null)
+                Console.WriteLine($"  Inner error: {ex.InnerException.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Extract supplier data from a PurchaseRecord
     /// </summary>
     private SupplierAccount ExtractSupplierFromRecord(object purchaseRecord)
@@ -2990,6 +3732,35 @@ class SageConnection : IDisposable
             var dateOpened = GetFieldValue(purchaseRecord, "DATE_OPENED");
             if (dateOpened is DateTime dt)
                 supplier.DateOpened = dt;
+        }
+        catch { }
+
+        try
+        {
+            var onHold = GetFieldValue(purchaseRecord, "ACCOUNT_ON_HOLD");
+            if (onHold != null)
+            {
+                if (short.TryParse(onHold.ToString(), out var holdValue))
+                    supplier.OnHold = holdValue != 0;
+                else if (onHold is bool holdBool)
+                    supplier.OnHold = holdBool;
+            }
+        }
+        catch { }
+
+        try
+        {
+            var status = GetFieldValue(purchaseRecord, "ACCOUNT_STATUS");
+            if (status != null && short.TryParse(status.ToString(), out var statusValue))
+                supplier.AccountStatus = statusValue;
+        }
+        catch { }
+
+        try
+        {
+            var creditPos = GetFieldValue(purchaseRecord, "CREDIT_POSITION");
+            if (creditPos != null && short.TryParse(creditPos.ToString(), out var creditPosValue))
+                supplier.CreditPosition = creditPosValue;
         }
         catch { }
 
@@ -3044,6 +3815,96 @@ class SageConnection : IDisposable
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// Get all configured credit bureaus
+    /// </summary>
+    public List<CreditBureauRecord> GetCreditBureaus()
+    {
+        var results = new List<CreditBureauRecord>();
+        if (_workspace == null) return results;
+
+        // Try candidate SDO type names
+        foreach (var typeName in new[] { "CreditBureauRecord", "BureauRecord", "CreditBureau" })
+        {
+            try
+            {
+                var record = InvokeComMethod(_workspace, "CreateObject", typeName);
+                if (record == null) continue;
+
+                InvokeComMethod(record, "MoveFirst");
+                while (true)
+                {
+                    var eof = InvokeComMethod(record, "IsEOF");
+                    if (eof != null && (bool)eof) break;
+
+                    var number  = GetFieldValue(record, "NUMBER");
+                    var name    = GetFieldValue(record, "NAME")?.ToString();
+                    var web     = GetFieldValue(record, "WEB_ADDRESS")?.ToString();
+                    var deleted = GetFieldValue(record, "RECORD_DELETED");
+
+                    if (deleted == null || Convert.ToInt16(deleted) == 0)
+                    {
+                        var num = number != null ? Convert.ToInt16(number) : (short)0;
+                        if (!string.IsNullOrWhiteSpace(name))
+                            results.Add(new CreditBureauRecord(num, name, string.IsNullOrWhiteSpace(web) ? null : web));
+                    }
+
+                    InvokeComMethod(record, "MoveNext");
+                }
+                return results; // success
+            }
+            catch { }
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Set name and web address on a credit bureau slot (NUMBER 1-100)
+    /// </summary>
+    public (bool success, string? error) SetCreditBureau(short number, string name, string? webAddress)
+    {
+        if (_workspace == null) return (false, "No workspace");
+
+        foreach (var typeName in new[] { "CreditBureauRecord", "BureauRecord", "CreditBureau" })
+        {
+            try
+            {
+                var record = InvokeComMethod(_workspace, "CreateObject", typeName);
+                if (record == null) continue;
+
+                InvokeComMethod(record, "MoveFirst");
+                while (true)
+                {
+                    var eof = InvokeComMethod(record, "IsEOF");
+                    if (eof != null && (bool)eof) break;
+
+                    var num = GetFieldValue(record, "NUMBER");
+                    if (num != null && Convert.ToInt16(num) == number)
+                    {
+                        InvokeComMethod(record, "Edit");
+                        SetFieldByName(record, "NAME", name);
+                        if (webAddress != null) SetFieldByName(record, "WEB_ADDRESS", webAddress);
+                        var result = InvokeComMethod(record, "Update");
+                        if (result != null && (bool)result)
+                            return (true, null);
+                        return (false, "Update() returned false");
+                    }
+
+                    InvokeComMethod(record, "MoveNext");
+                }
+                return (false, $"Credit bureau slot {number} not found");
+            }
+            catch (Exception ex)
+            {
+                // Try next type name
+                Console.WriteLine($"  SetCreditBureau via {typeName}: {ex.InnerException?.Message ?? ex.Message}");
+            }
+        }
+
+        return (false, "No compatible CreditBureau SDO type found");
     }
 
     /// <summary>
@@ -6989,6 +7850,77 @@ class SageConnection : IDisposable
     }
 
     /// <summary>
+    /// Read the document URL linked to a transaction by transaction number
+    /// </summary>
+    public string? GetDocumentLink(int transactionNumber)
+    {
+        if (_workspace == null) return null;
+        try
+        {
+            var auditHeader = InvokeComMethod(_workspace, "CreateObject", "AuditHeader");
+            if (auditHeader == null) return null;
+
+            InvokeComMethod(auditHeader, "MoveFirst");
+            while (true)
+            {
+                var eof = GetComProperty(auditHeader, "EOF");
+                if (eof != null && Convert.ToBoolean(eof)) break;
+
+                var txnNumVal = GetFieldValue(auditHeader, "TRAN_NUMBER");
+                if (txnNumVal != null && Convert.ToInt32(txnNumVal) == transactionNumber)
+                    return GetFieldValue(auditHeader, "DOCUMENT_URL")?.ToString();
+
+                InvokeComMethod(auditHeader, "MoveNext");
+            }
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  GetDocumentLink error: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Set a document URL on a transaction (e.g. link a PDF invoice)
+    /// </summary>
+    public bool SetDocumentLink(int transactionNumber, string url)
+    {
+        if (_workspace == null) return false;
+        try
+        {
+            var auditHeader = InvokeComMethod(_workspace, "CreateObject", "AuditHeader");
+            if (auditHeader == null) return false;
+
+            InvokeComMethod(auditHeader, "MoveFirst");
+            while (true)
+            {
+                var eof = GetComProperty(auditHeader, "EOF");
+                if (eof != null && Convert.ToBoolean(eof)) break;
+
+                var txnNumVal = GetFieldValue(auditHeader, "TRAN_NUMBER");
+                if (txnNumVal != null && Convert.ToInt32(txnNumVal) == transactionNumber)
+                {
+                    InvokeComMethod(auditHeader, "Edit");
+                    SetFieldByName(auditHeader, "DOCUMENT_URL", url);
+                    var result = InvokeComMethod(auditHeader, "Update");
+                    return result == null || Convert.ToBoolean(result);
+                }
+
+                InvokeComMethod(auditHeader, "MoveNext");
+            }
+
+            Console.WriteLine($"  SetDocumentLink: transaction {transactionNumber} not found");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  SetDocumentLink error: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Allocate a payment to an invoice
     /// </summary>
     public bool AllocatePayment(string accountRef, string paymentRef, string invoiceRef, decimal amount)
@@ -7447,6 +8379,354 @@ class SageConnection : IDisposable
 
         _disposed = true;
     }
+
+    /// <summary>
+    /// Probe a COM object's type library to discover all properties and methods via IDispatch/ITypeInfo.
+    /// Compares against the SDO Fields collection to show what's available beyond fields.
+    /// </summary>
+    public Dictionary<string, object> ProbeComMembers(string recordType)
+    {
+        var result = new Dictionary<string, object>();
+        if (_workspace == null)
+        {
+            result["error"] = "Not connected";
+            return result;
+        }
+
+        try
+        {
+            var record = InvokeComMethod(_workspace, "CreateObject", recordType);
+            if (record == null)
+            {
+                result["error"] = $"Could not create {recordType}";
+                return result;
+            }
+
+            // Move to first record so we have data to inspect
+            InvokeComMethod(record, "MoveFirst");
+
+            // 1. Enumerate SDO Fields collection
+            var sdoFields = new List<string>();
+            var fields = GetComProperty(record, "Fields");
+            if (fields != null)
+            {
+                var countObj = fields.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, fields, null);
+                int fieldCount = countObj is int fc ? fc : 0;
+                for (int i = 1; i <= fieldCount; i++)
+                {
+                    try
+                    {
+                        var field = fields.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, fields, new object[] { i });
+                        if (field != null)
+                        {
+                            var name = GetComProperty(field, "Name")?.ToString() ?? $"Field_{i}";
+                            sdoFields.Add(name);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            result["sdoFieldCount"] = sdoFields.Count;
+
+            // 2. Probe COM type info on the record object
+            var recordMembers = ProbeTypeInfo(record);
+            result["record"] = recordMembers;
+
+            // 3. Probe COM type info on the Fields collection
+            if (fields != null)
+            {
+                var fieldsMembers = ProbeTypeInfo(fields);
+                result["fieldsCollection"] = fieldsMembers;
+            }
+
+            // 4. Probe a single Field object
+            if (fields != null)
+            {
+                try
+                {
+                    var firstField = fields.GetType().InvokeMember("Item", BindingFlags.GetProperty, null, fields, new object[] { 1 });
+                    if (firstField != null)
+                    {
+                        var fieldMembers = ProbeTypeInfo(firstField);
+                        result["fieldObject"] = fieldMembers;
+                    }
+                }
+                catch { }
+            }
+
+            // 5. Compute what record COM properties are NOT in the Fields collection
+            if (recordMembers.ContainsKey("properties"))
+            {
+                var comProps = ((List<Dictionary<string, string>>)recordMembers["properties"])
+                    .Select(p => p["name"])
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                var sdoFieldSet = sdoFields.ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                var extraProperties = comProps.Except(sdoFieldSet, StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(x => x).ToList();
+
+                result["comPropertiesNotInFields"] = extraProperties;
+                result["sdoFieldsNotInCom"] = sdoFieldSet.Except(comProps, StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(x => x).ToList();
+            }
+
+            // 6. Try to read each extra property value
+            if (result.ContainsKey("comPropertiesNotInFields"))
+            {
+                var extraProps = (List<string>)result["comPropertiesNotInFields"];
+                var extraValues = new Dictionary<string, object?>();
+                foreach (var prop in extraProps)
+                {
+                    try
+                    {
+                        var val = GetComProperty(record, prop);
+                        if (val != null && val.GetType().IsCOMObject)
+                            extraValues[prop] = $"[COM Object: {val.GetType().Name}]";
+                        else
+                            extraValues[prop] = val;
+                    }
+                    catch (Exception ex)
+                    {
+                        extraValues[prop] = $"[Error: {ex.InnerException?.Message ?? ex.Message}]";
+                    }
+                }
+                result["extraPropertyValues"] = extraValues;
+            }
+        }
+        catch (Exception ex)
+        {
+            result["error"] = ex.Message;
+            if (ex.InnerException != null)
+                result["innerError"] = ex.InnerException.Message;
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Use IDispatch::GetTypeInfo to enumerate all members of a COM object
+    /// </summary>
+    private Dictionary<string, object> ProbeTypeInfo(object comObject)
+    {
+        var result = new Dictionary<string, object>();
+
+        IntPtr pUnk = IntPtr.Zero;
+        IntPtr pDisp = IntPtr.Zero;
+        IntPtr pTypeInfo = IntPtr.Zero;
+
+        try
+        {
+            pUnk = Marshal.GetIUnknownForObject(comObject);
+            Guid iidDispatch = new Guid("00020400-0000-0000-C000-000000000046");
+            int hr = Marshal.QueryInterface(pUnk, ref iidDispatch, out pDisp);
+
+            if (hr != 0 || pDisp == IntPtr.Zero)
+            {
+                result["note"] = "Object does not implement IDispatch";
+                return result;
+            }
+
+            // IDispatch vtable: QueryInterface(0), AddRef(1), Release(2),
+            //   GetTypeInfoCount(3), GetTypeInfo(4), GetIDsOfNames(5), Invoke(6)
+
+            // Call GetTypeInfoCount
+            var vtable = Marshal.ReadIntPtr(pDisp);
+            var getTypeInfoCountPtr = Marshal.ReadIntPtr(vtable, 3 * IntPtr.Size);
+            var getTypeInfoCount = Marshal.GetDelegateForFunctionPointer<GetTypeInfoCountDelegate>(getTypeInfoCountPtr);
+            hr = getTypeInfoCount(pDisp, out int typeInfoCount);
+
+            if (hr != 0 || typeInfoCount == 0)
+            {
+                result["note"] = "No type info available";
+                return result;
+            }
+
+            // Call GetTypeInfo(0, LOCALE_SYSTEM_DEFAULT, &pTypeInfo)
+            var getTypeInfoPtr = Marshal.ReadIntPtr(vtable, 4 * IntPtr.Size);
+            var getTypeInfo = Marshal.GetDelegateForFunctionPointer<GetTypeInfoDelegate>(getTypeInfoPtr);
+            hr = getTypeInfo(pDisp, 0, 0x0800 /* LOCALE_SYSTEM_DEFAULT */, out pTypeInfo);
+
+            if (hr != 0 || pTypeInfo == IntPtr.Zero)
+            {
+                result["note"] = "Could not get type info";
+                return result;
+            }
+
+            // Wrap the ITypeInfo pointer as a managed ITypeInfo
+            var typeInfo = (ITypeInfo)Marshal.GetObjectForIUnknown(pTypeInfo);
+
+            typeInfo.GetTypeAttr(out IntPtr pTypeAttr);
+            var typeAttr = Marshal.PtrToStructure<TYPEATTR>(pTypeAttr);
+
+            // Get the type name
+            typeInfo.GetDocumentation(-1, out string typeName, out string typeDoc, out _, out _);
+            result["typeName"] = typeName ?? "";
+            result["typeDoc"] = typeDoc ?? "";
+            result["funcCount"] = typeAttr.cFuncs;
+            result["varCount"] = typeAttr.cVars;
+
+            // Enumerate functions (methods + property accessors)
+            var methods = new List<Dictionary<string, string>>();
+            var properties = new List<Dictionary<string, string>>();
+
+            for (int i = 0; i < typeAttr.cFuncs; i++)
+            {
+                try
+                {
+                    typeInfo.GetFuncDesc(i, out IntPtr pFuncDesc);
+                    var funcDesc = Marshal.PtrToStructure<FUNCDESC>(pFuncDesc);
+
+                    typeInfo.GetDocumentation(funcDesc.memid, out string name, out string docStr, out _, out _);
+
+                    string kind = funcDesc.invkind switch
+                    {
+                        INVOKEKIND.INVOKE_FUNC => "Method",
+                        INVOKEKIND.INVOKE_PROPERTYGET => "PropertyGet",
+                        INVOKEKIND.INVOKE_PROPERTYPUT => "PropertyPut",
+                        INVOKEKIND.INVOKE_PROPERTYPUTREF => "PropertyPutRef",
+                        _ => $"Unknown({(int)funcDesc.invkind})"
+                    };
+
+                    var entry = new Dictionary<string, string>
+                    {
+                        ["name"] = name ?? $"func_{i}",
+                        ["kind"] = kind,
+                        ["description"] = docStr ?? "",
+                        ["dispId"] = funcDesc.memid.ToString(),
+                        ["params"] = funcDesc.cParams.ToString()
+                    };
+
+                    if (kind.StartsWith("Property"))
+                        properties.Add(entry);
+                    else
+                        methods.Add(entry);
+
+                    typeInfo.ReleaseFuncDesc(pFuncDesc);
+                }
+                catch { }
+            }
+
+            result["methods"] = methods;
+            result["properties"] = properties;
+
+            // Enumerate variables
+            var vars = new List<Dictionary<string, string>>();
+            for (int i = 0; i < typeAttr.cVars; i++)
+            {
+                try
+                {
+                    typeInfo.GetVarDesc(i, out IntPtr pVarDesc);
+                    var varDesc = Marshal.PtrToStructure<VARDESC>(pVarDesc);
+                    typeInfo.GetDocumentation(varDesc.memid, out string name, out string docStr, out _, out _);
+                    vars.Add(new Dictionary<string, string>
+                    {
+                        ["name"] = name ?? $"var_{i}",
+                        ["description"] = docStr ?? "",
+                        ["dispId"] = varDesc.memid.ToString()
+                    });
+                    typeInfo.ReleaseVarDesc(pVarDesc);
+                }
+                catch { }
+            }
+            if (vars.Count > 0)
+                result["vars"] = vars;
+
+            typeInfo.ReleaseTypeAttr(pTypeAttr);
+        }
+        catch (Exception ex)
+        {
+            result["error"] = ex.Message;
+        }
+        finally
+        {
+            if (pTypeInfo != IntPtr.Zero) Marshal.Release(pTypeInfo);
+            if (pDisp != IntPtr.Zero) Marshal.Release(pDisp);
+            if (pUnk != IntPtr.Zero) Marshal.Release(pUnk);
+        }
+
+        return result;
+    }
+
+    // Delegates for IDispatch vtable calls
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetTypeInfoCountDelegate(IntPtr pThis, out int pctinfo);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetTypeInfoDelegate(IntPtr pThis, int iTInfo, int lcid, out IntPtr ppTInfo);
+
+    /// <summary>
+    /// List all known Sage SDO record types that can be created via CreateObject
+    /// </summary>
+    public List<Dictionary<string, object>> ProbeAvailableObjectTypes()
+    {
+        var results = new List<Dictionary<string, object>>();
+        if (_workspace == null) return results;
+
+        // Known Sage SDO object type names
+        var knownTypes = new[]
+        {
+            "SalesRecord", "PurchaseRecord", "NominalRecord", "BankRecord",
+            "StockRecord", "InvoiceRecord", "SopRecord", "PopRecord",
+            "SopItem", "PopItem", "ProjectRecord", "CostCodeRecord",
+            "SetupData", "FinancialRecord", "JournalDebit", "JournalCredit",
+            "SalesDeliveryRecord", "PurchaseDeliveryRecord",
+            "DepartmentRecord", "CurrencyRecord", "TaxCodeRecord",
+            "FixedAssetRecord", "BillRecord", "PriceRecord",
+            "ActivityRecord", "GDNRecord", "GRNRecord",
+            "InvoiceItem", "BankNominalRecord"
+        };
+
+        foreach (var typeName in knownTypes)
+        {
+            var entry = new Dictionary<string, object> { ["type"] = typeName };
+            try
+            {
+                var obj = InvokeComMethod(_workspace, "CreateObject", typeName);
+                if (obj != null)
+                {
+                    entry["available"] = true;
+
+                    // Try to get field count
+                    try
+                    {
+                        var flds = GetComProperty(obj, "Fields");
+                        if (flds != null)
+                        {
+                            var cnt = flds.GetType().InvokeMember("Count", BindingFlags.GetProperty, null, flds, null);
+                            entry["fieldCount"] = cnt;
+                        }
+                    }
+                    catch { }
+
+                    // Get COM type name
+                    try
+                    {
+                        var probe = ProbeTypeInfo(obj);
+                        if (probe.ContainsKey("typeName"))
+                            entry["comTypeName"] = probe["typeName"];
+                        if (probe.ContainsKey("methods"))
+                            entry["methodCount"] = ((List<Dictionary<string, string>>)probe["methods"]).Count;
+                        if (probe.ContainsKey("properties"))
+                            entry["propertyCount"] = ((List<Dictionary<string, string>>)probe["properties"]).Count;
+                    }
+                    catch { }
+                }
+                else
+                {
+                    entry["available"] = false;
+                }
+            }
+            catch
+            {
+                entry["available"] = false;
+            }
+
+            results.Add(entry);
+        }
+
+        return results;
+    }
 }
 
 /// <summary>
@@ -7526,6 +8806,9 @@ public class SupplierAccount
     public decimal CreditLimit { get; set; }
     public string Currency { get; set; } = "";
     public DateTime? DateOpened { get; set; }
+    public bool OnHold { get; set; }
+    public short AccountStatus { get; set; }
+    public short CreditPosition { get; set; }
 }
 
 /// <summary>
